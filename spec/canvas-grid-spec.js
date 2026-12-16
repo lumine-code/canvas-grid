@@ -642,12 +642,43 @@ describe("CanvasGrid", () => {
     const { grid, frames } = current;
     grid.startSelection({ zone: "body", row: 0, column: 0 });
     grid.dragging = true;
-    grid.handleWindowMouseMove({ clientX: 100, clientY: 99 });
+    grid.handleWindowMouseMove({ clientX: 100, clientY: 99, buttons: 1 });
     frames.flush();
     expect(grid.scrollElement.scrollTop).toBeGreaterThan(0);
     expect(grid.normalizedSelections()[0].r1).toBeGreaterThan(0);
     grid.handleWindowMouseUp();
   });
+
+  for (const interruption of ["window blur", "grid blur", "lost release"]) {
+    it(`stops selection and pending edge scrolling on ${interruption}`, () => {
+      current = createGrid({
+        windowRows: Array.from({ length: 10 }, (_, index) => ({ a: index })),
+        totalRows: 10,
+      });
+      const { grid, frames } = current;
+      const move = (clientY, buttons) =>
+        window.dispatchEvent(
+          new MouseEvent("mousemove", { clientX: 100, clientY, buttons }),
+        );
+      grid.element.dispatchEvent(
+        new MouseEvent("mousedown", { clientX: 100, clientY: 30, buttons: 1 }),
+      );
+      move(99, 1);
+      expect(grid.dragScrollHandle).not.toBeNull();
+      const selection = grid.normalizedSelections();
+      expect(selection[0].r1).toBeGreaterThan(0);
+      if (interruption === "window blur")
+        window.dispatchEvent(new FocusEvent("blur"));
+      if (interruption === "grid blur")
+        grid.element.dispatchEvent(new FocusEvent("blur"));
+      move(30, interruption === "lost release" ? 0 : 1);
+      expect(grid.dragging).toBeFalse();
+      expect(grid.dragScrollHandle).toBeNull();
+      frames.flush();
+      expect(grid.scrollElement.scrollTop).toBe(0);
+      expect(grid.normalizedSelections()).toEqual(selection);
+    });
+  }
 
   it("uses the default cursor over native scrollbar areas", () => {
     current = createGrid({
