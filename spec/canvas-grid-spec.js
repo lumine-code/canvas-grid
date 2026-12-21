@@ -299,6 +299,58 @@ describe("CanvasGrid", () => {
     current = null;
   });
 
+  it("coalesces host wheel input and paints the new viewport only once", async () => {
+    jasmine.useRealClock();
+    const grid = new CanvasGrid({
+      columns: [{ key: "name", label: "Name", width: 100 }],
+      rows: Array.from({ length: 1000 }, (_, i) => ({ name: String(i) })),
+      commands: false,
+      observeTheme: false,
+    });
+    current = { grid };
+    grid.element.style.cssText += ";height:120px;width:300px";
+    jasmine.attachToDOM(grid.element);
+    grid.resize(300, 120);
+    const binding = globalThis.lumine.scrollbars.bindGrid(grid);
+    grid.disposables.push(binding);
+    lumine.config.set("editor.wheelScrollMultiplier", 1);
+    let frame = 0;
+    await waitForFrames(() => ++frame === 3);
+    const draw = spyOn(grid, "drawBase").and.callThrough();
+    const notify = jasmine.createSpy();
+    grid.onDidScroll(notify);
+    for (let i = 0; i < 5; i++) {
+      const wheel = new WheelEvent("wheel", {
+        bubbles: true,
+        cancelable: true,
+        deltaY: 4,
+      });
+      grid.scrollElement.dispatchEvent(wheel);
+      expect(wheel.defaultPrevented).toBeTrue();
+    }
+    await waitForFrames(() => notify.calls.any());
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    expect(grid.scrollElement.scrollTop).toBe(20);
+    expect(draw).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledTimes(1);
+  });
+
+  it("publishes wheel movement once without repainting the same offset on native scroll", () => {
+    current = createGrid();
+    const { grid } = current;
+    const schedule = spyOn(grid, "scheduleDraw").and.callThrough();
+    const listener = jasmine.createSpy();
+    grid.onDidScroll(listener);
+    grid.scrollElement.scrollTop = 20;
+    grid.paintScrollFrame();
+    grid.scrollElement.dispatchEvent(new Event("scroll"));
+    expect(schedule).not.toHaveBeenCalled();
+    expect(listener).toHaveBeenCalledTimes(1);
+    grid.scrollElement.scrollTop = 30;
+    grid.scrollElement.dispatchEvent(new Event("scroll"));
+    expect(schedule).toHaveBeenCalledTimes(1);
+  });
+
   it("uses a fixed DOM, a DPR-sized canvas, and an accessible active-cell mirror", () => {
     current = createGrid({
       baseRow: 100,
