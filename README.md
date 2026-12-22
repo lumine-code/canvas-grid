@@ -52,6 +52,8 @@ Call `setScrollEndInset(pixels)` with the height of an overflowing horizontal ov
 
 In Lumine, the renderer inherits the shared `--data-grid-*` theme tokens for dimensions and semantic colors. A host can override one grid locally with the corresponding `--canvas-grid-*` token without changing the editor-wide table style. Dimensions accept CSS lengths, including `em`, `rem`, and `calc()`; the attached grid resolves them to pixels. Colors are resolved through CSS too, including relative colors and `currentColor`.
 
+Set a solid CSS background color on the grid element to allow subpixel text smoothing where available. The grid paints that color on an opaque base canvas and keeps selections on a transparent overlay. Transparent backgrounds and background images keep the base transparent. Custom cell painters should fill their own backgrounds when erasing content on an opaque surface.
+
 When moving a grid between documents, call `grid.bindDocument(targetDocument)` to rebind resize observation, drawing, pointer capture and DPI while retaining rows, selection and scroll state. The constructor also accepts `document` for a grid created directly in another window.
 
 ## Exports
