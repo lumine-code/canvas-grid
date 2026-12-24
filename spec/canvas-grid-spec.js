@@ -294,6 +294,31 @@ describe("PagedRowCache", () => {
 describe("CanvasGrid", () => {
   let current;
 
+  it("paints both layers in each resize delivery during a drag", () => {
+    let deliver;
+    current = createGrid({
+      resizeObserverFactory(callback) {
+        deliver = callback;
+        return { observe() {}, disconnect() {} };
+      },
+    });
+    const { grid } = current;
+    const base = spyOn(grid, "drawBase").and.callThrough();
+    const overlay = spyOn(grid, "drawOverlay").and.callThrough();
+    let width;
+    Object.defineProperties(grid.element, {
+      clientWidth: { get: () => width },
+      clientHeight: { value: 100 },
+    });
+    for (width of [320, 220, 280]) {
+      deliver();
+      expect(grid.viewWidth).toBe(width);
+      expect(grid.framePending).toBeFalse();
+    }
+    expect(base).toHaveBeenCalledTimes(3);
+    expect(overlay).toHaveBeenCalledTimes(3);
+  });
+
   afterEach(() => {
     current?.grid.destroy();
     current = null;
