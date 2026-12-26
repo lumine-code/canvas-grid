@@ -86,6 +86,48 @@ describe("AxisMetrics", () => {
 });
 
 describe("PagedRowCache", () => {
+  it("does not start a retired request on the replacement loader", async (t) => {
+    const first = t.mock.fn(() => [[1]]);
+    const second = t.mock.fn(() => [[2]]);
+    const cache = new PagedRowCache({ rowCount: 1, fetchRows: first });
+    t.after(() => cache.destroy());
+    const retired = cache.row(0);
+    cache.configure({ fetchRows: second });
+    assert.deepEqual(await cache.row(0), [2]);
+    assert.equal(await retired, undefined);
+    assert.equal(first.mock.callCount(), 0);
+    assert.equal(second.mock.callCount(), 1);
+  });
+
+  it("does not adopt a newer copy of the same page or report a retired error", async (t) => {
+    const page = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const onDidError = t.mock.fn();
+    let first = true;
+    const cache = new PagedRowCache({
+      rowCount: 3,
+      pageSize: 1,
+      onDidError,
+      fetchRows({ signal }) {
+        if (!first) return [["current"]];
+        first = false;
+        started.resolve(signal);
+        return page.promise;
+      },
+    });
+    t.after(() => cache.destroy());
+    const previous = cache.row(0);
+    const signal = await started.promise;
+    cache.retainPages([]);
+    assert.equal(signal.aborted, true);
+    assert.deepEqual(await cache.row(0), ["current"]);
+    assert.equal(await previous, undefined);
+    page.reject(new Error("late"));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(onDidError.mock.callCount(), 0);
+    assert.deepEqual(cache.stateForRow(0).row, ["current"]);
+  });
+
   it("keeps at most three requested pages", async () => {
     const calls = [];
     const cache = new PagedRowCache({

@@ -1,6 +1,7 @@
 const { describe, it, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
 const { isDeepStrictEqual } = require("node:util");
+const { setImmediate: nextTurn } = require("node:timers/promises");
 const {
   AxisMetrics,
   CanvasGrid,
@@ -128,6 +129,11 @@ function createGrid(options = {}) {
     overlayContext,
     className: "sqlite-view-grid",
     commandPrefix: "sqlite-view",
+    clipboard: {
+      write() {
+        throw new Error("Provide a test clipboard before copying");
+      },
+    },
     commands,
     requestAnimationFrame: (callback) => frames.request(callback),
     cancelAnimationFrame: (id) => frames.cancel(id),
@@ -964,6 +970,201 @@ describe("CanvasGrid", () => {
     assert.equal(requests, 1);
   });
 
+  for (const kind of ["previous", "next", "end"]) {
+    for (const failure of [false, true]) {
+      it(`ignores the old ${kind} ${failure ? "error" : "window"} without disturbing a retry on another source`, async (t) => {
+        const old = Promise.withResolvers();
+        const active = Promise.withResolvers();
+        const requests = [old, active];
+        const load = t.mock.fn(() => requests.shift().promise);
+        const onError = t.mock.fn();
+        const rows = [{ a: 10 }, { a: 11 }];
+        const source = {
+          baseRow: 10,
+          hasNext: true,
+          hasPrevious: true,
+          totalRows: 100,
+        };
+        current = createGrid({
+          ...source,
+          windowRows: rows,
+          onNeedPrevious: load,
+          onNeedNext: load,
+          onRequestEnd: load,
+          onError,
+        });
+        const { grid } = current;
+        const request = () =>
+          kind === "end"
+            ? grid.moveToEnd()
+            : grid.requestBoundary(kind === "next" ? 1 : -1);
+        request();
+        grid.setData({ rowCount: 1, fetchRows: () => [{ a: 0 }] });
+        assert.equal(grid.pendingNavigation, null);
+        grid.setWindow({ ...source, rows: [{ a: 20 }, { a: 21 }] });
+        request();
+        const target = grid.pendingNavigation;
+        if (failure) old.reject(new Error("old boundary"));
+        else old.resolve({ baseRow: 77, rows: [{ a: "old" }] });
+        await nextTurn();
+        request();
+        assert.equal(load.mock.callCount(), 2);
+        assert.equal(grid.baseRow, 10);
+        assert.equal(grid.pendingNavigation.absoluteRow, target.absoluteRow);
+        assert.equal(onError.mock.callCount(), 0);
+        active.resolve({
+          baseRow: target.absoluteRow,
+          rows: [{ a: "new" }],
+          totalRows: 100,
+        });
+        await nextTurn();
+        assert.equal(grid.publicActiveCell().row, target.absoluteRow);
+        assert.equal(grid.windowRows[0].a, "new");
+        assert.equal(grid.pendingNavigation, null);
+      });
+    }
+  }
+
+  it("applies only the latest keyboard request, including a scroll promoted to a move", async (t) => {
+    const boundary = Promise.withResolvers();
+    const end = Promise.withResolvers();
+    const onNeedNext = t.mock.fn(() => boundary.promise);
+    current = createGrid({
+      windowRows: [{ a: 1 }, { a: 2 }],
+      hasNext: true,
+      totalRows: null,
+      onNeedNext,
+      onRequestEnd: () => end.promise,
+    });
+    const { grid } = current;
+    grid.moveActiveSelectionTo(1, 1);
+    grid.requestBoundary(1, "scroll");
+    grid.moveActiveSelection(1, 0);
+    assert.equal(onNeedNext.mock.callCount(), 1);
+    assert.equal(grid.pendingNavigation.absoluteRow, 2);
+    grid.moveToEnd();
+    boundary.resolve({ baseRow: 2, rows: [{ a: "older" }] });
+    await nextTurn();
+    assert.equal(grid.baseRow, 0);
+    assert.ok(grid.pendingNavigation.end);
+    end.resolve({ baseRow: 14, rows: [{ a: 15 }, { a: 16 }], totalRows: 16 });
+    await nextTurn();
+    assert.deepEqual(grid.publicActiveCell(), {
+      row: 15,
+      column: 1,
+      windowRow: 1,
+    });
+  });
+
+  it("allows an async boundary request to finish after publishing metadata for the same rows", async () => {
+    const page = Promise.withResolvers();
+    const rows = [{ a: 1 }, { a: 2 }];
+    current = createGrid({
+      windowRows: rows,
+      hasNext: true,
+      onNeedNext: () => page.promise,
+    });
+    const { grid } = current;
+    grid.moveActiveSelectionTo(1, 1);
+    grid.moveActiveSelection(1, 0);
+    grid.setWindow({ rows, hasNext: true, totalRows: 3 });
+    page.resolve({ rows: [...rows, { a: 3 }], totalRows: 3 });
+    await nextTurn();
+    assert.deepEqual(grid.publicActiveCell(), {
+      row: 2,
+      column: 1,
+      windowRow: 2,
+    });
+    assert.equal(grid.pendingNavigation, null);
+  });
+
+  it("reports a live boundary failure once and allows a new request", async (t) => {
+    const failure = Promise.withResolvers();
+    const onError = t.mock.fn();
+    const error = new Error("current read failed");
+    current = createGrid({
+      windowRows: [{ a: 1 }],
+      hasNext: true,
+      onNeedNext: () => failure.promise,
+      onError,
+    });
+    const { grid } = current;
+    grid.requestBoundary(1);
+    failure.reject(error);
+    await nextTurn();
+    assert.deepEqual(
+      onError.mock.calls.map((call) => call.arguments),
+      [[error, { direction: 1, reason: "keyboard" }]],
+    );
+    assert.equal(grid.requestedNext, false);
+    assert.equal(grid.pendingNavigation, null);
+    grid.updateOptions({
+      onNeedNext: () => ({ baseRow: 1, rows: [{ a: 2 }] }),
+    });
+    grid.requestBoundary(1);
+    assert.equal(grid.publicActiveCell().row, 1);
+  });
+
+  it("retires a pending End failure on destruction", async (t) => {
+    const end = Promise.withResolvers();
+    const onError = t.mock.fn();
+    current = createGrid({
+      windowRows: [{ a: 1 }],
+      hasNext: true,
+      onRequestEnd: () => end.promise,
+      onError,
+    });
+    current.grid.moveToEnd();
+    current.grid.destroy();
+    end.reject(new Error("late End"));
+    await nextTurn();
+    assert.equal(onError.mock.callCount(), 0);
+  });
+
+  it("allows another boundary after a same-range replacement and ignores the earlier result", async () => {
+    const first = Promise.withResolvers();
+    const second = Promise.withResolvers();
+    const pending = [first, second];
+    current = createGrid({
+      windowRows: [{ a: "old" }],
+      hasNext: true,
+      onNeedNext: () => pending.shift().promise,
+    });
+    const { grid } = current;
+    grid.requestBoundary(1);
+    grid.setWindow({ rows: [{ a: "new" }], hasNext: true });
+    assert.equal(grid.requestedNext, false);
+    assert.equal(grid.pendingNavigation, null);
+    grid.requestBoundary(1);
+    first.resolve({ baseRow: 9, rows: [{ a: "stale" }] });
+    await nextTurn();
+    assert.equal(grid.windowRows[0].a, "new");
+    assert.equal(grid.requestedNext, true);
+    second.resolve({ baseRow: 1, rows: [{ a: "current" }] });
+    await nextTurn();
+    assert.equal(grid.windowRows[0].a, "current");
+    assert.equal(grid.publicActiveCell().row, 1);
+  });
+
+  it("does not jump to a delayed End after the user chose another cell", async () => {
+    const end = Promise.withResolvers();
+    current = createGrid({
+      windowRows: [{ a: 1 }, { a: 2 }],
+      hasNext: true,
+      onRequestEnd: () => end.promise,
+    });
+    const { grid } = current;
+    grid.moveToEnd();
+    grid.moveActiveSelectionTo(1, 0);
+    end.resolve({ baseRow: 99, rows: [{ a: 100 }], totalRows: 100 });
+    await nextTurn();
+    assert.deepEqual(grid.publicActiveCell(), {
+      row: 1,
+      column: 0,
+      windowRow: 1,
+    });
+  });
+
   it("sorts a selected header and copies rectangular selections as TSV", async (t) => {
     const sorted = [];
     const clipboard = { write: t.mock.fn() };
@@ -1128,6 +1329,27 @@ describe("CanvasGrid", () => {
     assert.equal(clipboard.write.mock.callCount(), 0);
   });
 
+  it("yields during a large copy and writes a complete TSV only for a live source", async (t) => {
+    const clipboard = { write: t.mock.fn() };
+    const rows = Array.from({ length: 2500 }, (_, i) => ({ a: "α", b: i }));
+    current = createGrid({ rows, windowRows: undefined, clipboard });
+    const { grid } = current;
+    grid.selectAll();
+    const expected = rows.map(({ a, b }) => `${a}\t${b}`).join("\n");
+    const completed = grid.copySelection();
+    await nextTurn();
+    assert.equal(clipboard.write.mock.callCount(), 0);
+    assert.equal(await completed, expected);
+    assert.deepEqual(clipboard.write.mock.calls[0].arguments, [expected]);
+
+    const interrupted = grid.copySelection();
+    await nextTurn();
+    grid.setRows({ rows: [{ a: "new" }] });
+    assert.equal(await interrupted, null);
+    await nextTurn();
+    assert.equal(clipboard.write.mock.callCount(), 1);
+  });
+
   it("resolves unloaded cells before copying them", async (t) => {
     const clipboard = { write: t.mock.fn() };
     const resolver = t.mock.fn(({ columnIndex }) =>
@@ -1145,6 +1367,150 @@ describe("CanvasGrid", () => {
 
     assert.equal(await grid.copySelection(), "fetched-a\tfetched-b");
     assert.equal(resolver.mock.callCount(), 2);
+  });
+
+  for (const change of ["rows", "window", "pages", "columns", "destroy"]) {
+    it(`retires a pending row copy and confirmation on ${change}`, async (t) => {
+      const row = Promise.withResolvers();
+      const onError = t.mock.fn();
+      const onConfirm = t.mock.fn();
+      const clipboard = { write: t.mock.fn() };
+      current = createGrid({
+        windowRows: [{ a: "old" }],
+        baseRow: 12,
+        clipboard,
+        onConfirm,
+        onError,
+      });
+      const { grid } = current;
+      grid.moveActiveSelectionTo(0, 0);
+      t.mock.method(grid, "rowAt", () => row.promise);
+      const copy = grid.copySelection();
+      const confirm = grid.confirmActiveCell();
+      if (change === "rows") grid.setRows({ rows: [{ a: "new" }] });
+      if (change === "window")
+        grid.setWindow({ baseRow: 12, rows: [{ a: "new" }] });
+      if (change === "pages")
+        grid.setData({ rowCount: 1, fetchRows: () => [{ a: "new" }] });
+      if (change === "columns") grid.setColumns([{ key: "b" }, { key: "a" }]);
+      if (change === "destroy") grid.destroy();
+      assert.deepEqual(
+        await Promise.race([Promise.all([copy, confirm]), nextTurn("waiting")]),
+        [null, undefined],
+      );
+      if (change === "pages" || change === "destroy")
+        row.reject(new Error("stale row"));
+      else row.resolve({ a: "old" });
+      await nextTurn();
+      assert.equal(clipboard.write.mock.callCount(), 0);
+      assert.equal(onConfirm.mock.callCount(), 0);
+      assert.equal(onError.mock.callCount(), 0);
+    });
+  }
+
+  for (const change of ["replace", "destroy", "reject"]) {
+    it(`never writes or requests more cells when the resolver outlives the source (${change})`, async (t) => {
+      const reading = Promise.withResolvers();
+      const cell = Promise.withResolvers();
+      const resolveCell = t.mock.fn(() => {
+        reading.resolve();
+        return cell.promise;
+      });
+      const clipboard = { writeText: t.mock.fn() };
+      const onError = t.mock.fn();
+      current = createGrid({
+        windowRows: [{ a: 1, b: 2 }],
+        resolveCell,
+        clipboard,
+        onError,
+      });
+      const { grid } = current;
+      grid.selectAll();
+      const copy = grid.copySelection();
+      await reading.promise;
+      if (change === "destroy") grid.destroy();
+      else grid.setWindow({ rows: [{ a: 3, b: 4 }] });
+      if (change === "reject") cell.reject(new Error("old data"));
+      else cell.resolve("stale");
+      assert.equal(await copy, null);
+      await nextTurn();
+      assert.equal(resolveCell.mock.callCount(), 1);
+      assert.equal(clipboard.writeText.mock.callCount(), 0);
+      assert.equal(onError.mock.callCount(), 0);
+    });
+  }
+
+  it("keeps a copy through column metadata, resize, tile publication and an appended page", async (t) => {
+    const row = { a: 1, b: 2 };
+    const first = Promise.withResolvers();
+    const reading = Promise.withResolvers();
+    const clipboard = { write: t.mock.fn() };
+    current = createGrid({
+      windowRows: [row],
+      baseRow: 10,
+      hasNext: true,
+      clipboard,
+      resolveCell({ columnIndex, absoluteRow, value }) {
+        assert.equal(absoluteRow, 10);
+        reading.resolve();
+        return columnIndex === 0 ? first.promise : value;
+      },
+    });
+    const { grid } = current;
+    grid.selectAll();
+    const copy = grid.copySelection();
+    await reading.promise;
+    grid.resize(300, 120);
+    grid.setColumns([
+      { key: "a", label: "renamed", width: 100 },
+      { key: "b", formatCell: () => "other" },
+    ]);
+    grid.updateOptions({ busy: true, resolveCell: () => "other" });
+    grid.setWindow({ rows: [row, { a: 3, b: 4 }], baseRow: 10, totalRows: 12 });
+    first.resolve("fetched");
+    assert.equal(await copy, "fetched\t2");
+    assert.deepEqual(clipboard.write.mock.calls[0].arguments, ["fetched\t2"]);
+  });
+
+  it("discards a delayed offset page after reconfiguring even the same loader", async (t) => {
+    const page = Promise.withResolvers();
+    const requested = Promise.withResolvers();
+    const clipboard = { write: t.mock.fn() };
+    const onError = t.mock.fn();
+    const onConfirm = t.mock.fn();
+    let first = true;
+    const fetchRows = ({ signal }) => {
+      if (!first) return [{ a: "new" }];
+      first = false;
+      requested.resolve(signal);
+      return page.promise;
+    };
+    current = createGrid({
+      windowRows: undefined,
+      rowCount: 1,
+      fetchRows,
+      clipboard,
+      onConfirm,
+      onError,
+    });
+    const { grid } = current;
+    const signal = await requested.promise;
+    grid.moveActiveSelectionTo(0, 0);
+    const copy = grid.copySelection();
+    const confirm = grid.confirmActiveCell();
+    grid.setData({ rowCount: 1, fetchRows });
+    assert.equal(signal.aborted, true);
+    await grid.whenIdle();
+    page.reject(new Error("late page"));
+    assert.equal(await copy, null);
+    await confirm;
+    await nextTurn();
+    assert.equal(onError.mock.callCount(), 0);
+    assert.equal(onConfirm.mock.callCount(), 0);
+    assert.equal(clipboard.write.mock.callCount(), 0);
+    assert.equal(await grid.copySelection(), "new");
+    await grid.confirmActiveCell();
+    assert.equal(onConfirm.mock.calls[0].arguments[0].value, "new");
   });
 
   it("caps an explicit keyset window at three pages", () => {

@@ -38,6 +38,8 @@ document.body.appendChild(grid.element);
 
 Call `destroy()` before discarding a grid. Consumers that use paged data should also treat every `fetchRows` signal as authoritative and stop work when it is aborted.
 
+Replacing a source or destroying the grid retires pending reads. If this happens while rows or cells are loading, `copySelection()` resolves to `null` without writing to the clipboard. Late confirmations, page results and navigation errors are ignored. Updating column widths or labels preserves pending reads when column keys stay in the same order. A window can append rows or update metadata during a read if it keeps the original row objects at the same positions and the same base row.
+
 Pass `rowCount` with `fetchRows({offset, limit, signal})` for offset paging, or `baseRow`, `windowRows`, `hasPrevious`, `hasNext` and boundary callbacks for a host-managed keyset window. An ordinary `rows` array selects the unbounded in-memory mode. Set `copyRows: false` only when the host owns the outer array and keeps its row objects stable.
 
 Columns may define `formatCell(value, row, rowIndex)` for plain text or `paintCell(context, details)` for custom synchronous drawing. Painters receive a clipped context and must not retain it. Use `rowMetrics` to share an `AxisMetrics` instance with a model that owns variable row heights.
