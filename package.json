@@ -23,8 +23,9 @@
     "node": ">=24"
   },
   "scripts": {
-    "test": "lumine --test spec",
-    "test:geometry": "node --test test/scroll-end-inset.test.js",
+    "test": "npm run test:unit && npm run test:integration",
+    "test:unit": "node --test \"test/unit/**/*.test.js\"",
+    "test:integration": "lumine --test test/integration",
     "lint": "eslint . --max-warnings 0",
     "format": "prettier --write .",
     "format:check": "prettier --check ."

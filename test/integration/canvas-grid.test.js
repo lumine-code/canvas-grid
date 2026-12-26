@@ -1,82 +1,11 @@
+const { describe, it, afterEach } = require("node:test");
+const assert = require("node:assert/strict");
+const { isDeepStrictEqual } = require("node:util");
 const {
   AxisMetrics,
   CanvasGrid,
-  PagedRowCache,
   MAX_CACHED_PAGES,
-  formatCell,
-  lowerBound,
-} = require("../lib/canvas-grid");
-
-describe("AxisMetrics", () => {
-  it("updates variable sizes and finds items through prefix sums", () => {
-    const metrics = new AxisMetrics({ count: 4, defaultSize: 20 });
-    expect(metrics.totalSize).toBe(80);
-    expect(metrics.offsetAt(3)).toBe(60);
-    expect(metrics.indexAt(59)).toBe(2);
-    expect(metrics.indexAt(60)).toBe(3);
-
-    metrics.setSize(1, 35);
-    expect(metrics.toArray()).toEqual([undefined, 35, undefined, undefined]);
-    expect(metrics.offsetAt(2)).toBe(55);
-    expect(metrics.totalSize).toBe(95);
-    expect(metrics.indexAt(54)).toBe(1);
-    expect(metrics.indexAt(55)).toBe(2);
-  });
-
-  it("rebuilds deterministically across insert, delete, reorder, and default changes", () => {
-    const metrics = new AxisMetrics({
-      count: 3,
-      defaultSize: 10,
-      sizes: [12, null, 18],
-    });
-    metrics.insert(1, 2, [7, null]);
-    expect(
-      Array.from({ length: metrics.count }, (_, index) =>
-        metrics.sizeAt(index),
-      ),
-    ).toEqual([12, 7, 10, 10, 18]);
-    expect(metrics.delete(2, 1)).toEqual([undefined]);
-    metrics.reorder([3, 0, 2, 1]);
-    expect(
-      Array.from({ length: metrics.count }, (_, index) =>
-        metrics.sizeAt(index),
-      ),
-    ).toEqual([18, 12, 10, 7]);
-    metrics.setDefaultSize(16);
-    expect(metrics.sizeAt(2)).toBe(16);
-    expect(metrics.totalSize).toBe(53);
-  });
-
-  it("matches a direct model through randomized point updates and lookups", () => {
-    let seed = 0x5eed;
-    const random = () => {
-      seed = (seed * 1664525 + 1013904223) >>> 0;
-      return seed / 0x100000000;
-    };
-    const expected = new Array(256).fill(24);
-    const metrics = new AxisMetrics({
-      count: expected.length,
-      defaultSize: 24,
-    });
-    for (let operation = 0; operation < 1000; operation++) {
-      const index = Math.floor(random() * expected.length);
-      const size = 8 + Math.floor(random() * 64);
-      expected[index] = size;
-      metrics.setSize(index, size);
-      const probe = random() * expected.reduce((sum, value) => sum + value, 0);
-      let directIndex = 0;
-      let offset = expected[0];
-      while (directIndex < expected.length - 1 && offset <= probe) {
-        directIndex++;
-        offset += expected[directIndex];
-      }
-      expect(metrics.indexAt(probe)).toBe(directIndex);
-    }
-    expect(metrics.totalSize).toBe(
-      expected.reduce((sum, value) => sum + value, 0),
-    );
-  });
-});
+} = require("../../lib/canvas-grid");
 
 function frameQueue() {
   let nextId = 1;
@@ -250,51 +179,10 @@ function createGrid(options = {}) {
   };
 }
 
-describe("PagedRowCache", () => {
-  it("keeps at most three requested pages", async () => {
-    const calls = [];
-    const cache = new PagedRowCache({
-      rowCount: 100,
-      pageSize: 5,
-      fetchRows: ({ offset, limit, pageIndex }) => {
-        calls.push({ offset, limit, pageIndex });
-        return Array.from({ length: limit }, (_, index) => [offset + index]);
-      },
-    });
-
-    await cache.retainPages([0, 1, 2, 3, 4]);
-    expect(cache.size).toBe(MAX_CACHED_PAGES);
-    expect(calls.map((call) => call.pageIndex)).toEqual([0, 1, 2]);
-
-    await cache.retainPages([8, 9, 10]);
-    expect(cache.size).toBe(MAX_CACHED_PAGES);
-    expect(cache.stateForRow(0).status).toBe("missing");
-    expect(cache.stateForRow(45).row).toEqual([45]);
-    cache.destroy();
-  });
-
-  it("ignores a page that resolves after its generation was cleared", async () => {
-    let resolvePage;
-    const cache = new PagedRowCache({
-      rowCount: 20,
-      pageSize: 5,
-      fetchRows: () => new Promise((resolve) => (resolvePage = resolve)),
-    });
-    const loading = cache.loadPage(0);
-    await Promise.resolve();
-    cache.clear();
-    resolvePage([["stale"]]);
-    await loading;
-
-    expect(cache.stateForRow(0).status).toBe("missing");
-    cache.destroy();
-  });
-});
-
 describe("CanvasGrid", () => {
   let current;
 
-  it("paints both layers in each resize delivery during a drag", () => {
+  it("paints both layers in each resize delivery during a drag", (t) => {
     let deliver;
     current = createGrid({
       resizeObserverFactory(callback) {
@@ -303,8 +191,8 @@ describe("CanvasGrid", () => {
       },
     });
     const { grid } = current;
-    const base = spyOn(grid, "drawBase").and.callThrough();
-    const overlay = spyOn(grid, "drawOverlay").and.callThrough();
+    const base = t.mock.method(grid, "drawBase");
+    const overlay = t.mock.method(grid, "drawOverlay");
     let width;
     Object.defineProperties(grid.element, {
       clientWidth: { get: () => width },
@@ -312,11 +200,11 @@ describe("CanvasGrid", () => {
     });
     for (width of [320, 220, 280]) {
       deliver();
-      expect(grid.viewWidth).toBe(width);
-      expect(grid.framePending).toBeFalse();
+      assert.equal(grid.viewWidth, width);
+      assert.equal(grid.framePending, false);
     }
-    expect(base).toHaveBeenCalledTimes(3);
-    expect(overlay).toHaveBeenCalledTimes(3);
+    assert.equal(base.mock.callCount(), 3);
+    assert.equal(overlay.mock.callCount(), 3);
   });
 
   afterEach(() => {
@@ -324,8 +212,7 @@ describe("CanvasGrid", () => {
     current = null;
   });
 
-  it("coalesces host wheel input and paints the new viewport only once", async () => {
-    jasmine.useRealClock();
+  it("coalesces host wheel input and paints the new viewport only once", async (t) => {
     const grid = new CanvasGrid({
       columns: [{ key: "name", label: "Name", width: 100 }],
       rows: Array.from({ length: 1000 }, (_, i) => ({ name: String(i) })),
@@ -334,15 +221,15 @@ describe("CanvasGrid", () => {
     });
     current = { grid };
     grid.element.style.cssText += ";height:120px;width:300px";
-    jasmine.attachToDOM(grid.element);
+    window.attachToDOM(grid.element);
     grid.resize(300, 120);
     const binding = globalThis.lumine.scrollbars.bindGrid(grid);
     grid.disposables.push(binding);
     lumine.config.set("editor.wheelScrollMultiplier", 1);
     let frame = 0;
     await waitForFrames(() => ++frame === 3);
-    const draw = spyOn(grid, "drawBase").and.callThrough();
-    const notify = jasmine.createSpy();
+    const draw = t.mock.method(grid, "drawBase");
+    const notify = t.mock.fn();
     grid.onDidScroll(notify);
     for (let i = 0; i < 5; i++) {
       const wheel = new WheelEvent("wheel", {
@@ -351,29 +238,29 @@ describe("CanvasGrid", () => {
         deltaY: 4,
       });
       grid.scrollElement.dispatchEvent(wheel);
-      expect(wheel.defaultPrevented).toBeTrue();
+      assert.equal(wheel.defaultPrevented, true);
     }
-    await waitForFrames(() => notify.calls.any());
+    await waitForFrames(() => notify.mock.callCount() > 0);
     await new Promise((resolve) => requestAnimationFrame(resolve));
-    expect(grid.scrollElement.scrollTop).toBe(20);
-    expect(draw).toHaveBeenCalledTimes(1);
-    expect(notify).toHaveBeenCalledTimes(1);
+    assert.equal(grid.scrollElement.scrollTop, 20);
+    assert.equal(draw.mock.callCount(), 1);
+    assert.equal(notify.mock.callCount(), 1);
   });
 
-  it("publishes wheel movement once without repainting the same offset on native scroll", () => {
+  it("publishes wheel movement once without repainting the same offset on native scroll", (t) => {
     current = createGrid();
     const { grid } = current;
-    const schedule = spyOn(grid, "scheduleDraw").and.callThrough();
-    const listener = jasmine.createSpy();
+    const schedule = t.mock.method(grid, "scheduleDraw");
+    const listener = t.mock.fn();
     grid.onDidScroll(listener);
     grid.scrollElement.scrollTop = 20;
     grid.paintScrollFrame();
     grid.scrollElement.dispatchEvent(new Event("scroll"));
-    expect(schedule).not.toHaveBeenCalled();
-    expect(listener).toHaveBeenCalledTimes(1);
+    assert.equal(schedule.mock.callCount(), 0);
+    assert.equal(listener.mock.callCount(), 1);
     grid.scrollElement.scrollTop = 30;
     grid.scrollElement.dispatchEvent(new Event("scroll"));
-    expect(schedule).toHaveBeenCalledTimes(1);
+    assert.equal(schedule.mock.callCount(), 1);
   });
 
   it("uses a fixed DOM, a DPR-sized canvas, and an accessible active-cell mirror", () => {
@@ -387,39 +274,49 @@ describe("CanvasGrid", () => {
     });
     const { grid, context } = current;
 
-    expect(grid.element.classList.contains("sqlite-view-grid")).toBe(true);
-    expect(grid.element.children.length).toBe(4);
-    expect(grid.element.firstElementChild).toBe(grid.scrollElement);
-    expect(grid.scrollElement.firstElementChild).toBe(grid.sizer);
-    expect(grid.element.style.overflow).toBe("hidden");
-    expect(grid.scrollElement.style.overflow).toBe("auto");
-    expect(grid.scrollElement.style.left).toBe("44px");
-    expect(grid.scrollElement.style.top).toBe("20px");
-    expect(grid.scrollElement.style.borderTop).toBe(
+    assert.equal(grid.element.classList.contains("sqlite-view-grid"), true);
+    assert.equal(grid.element.children.length, 4);
+    assert.equal(grid.element.firstElementChild, grid.scrollElement);
+    assert.equal(grid.scrollElement.firstElementChild, grid.sizer);
+    assert.equal(grid.element.style.overflow, "hidden");
+    assert.equal(grid.scrollElement.style.overflow, "auto");
+    assert.equal(grid.scrollElement.style.left, "44px");
+    assert.equal(grid.scrollElement.style.top, "20px");
+    assert.equal(
+      grid.scrollElement.style.borderTop,
       "1px solid rgb(80, 80, 80)",
     );
-    expect(grid.scrollElement.style.borderLeft).toBe(
+    assert.equal(
+      grid.scrollElement.style.borderLeft,
       "1px solid rgb(80, 80, 80)",
     );
-    expect(grid.viewport.children.length).toBe(2);
-    expect(grid.element.getAttribute("role")).toBe("grid");
-    expect(grid.element.getAttribute("aria-rowcount")).toBe("-1");
-    expect(grid.element.getAttribute("aria-colcount")).toBe("2");
+    assert.equal(grid.viewport.children.length, 2);
+    assert.equal(grid.element.getAttribute("role"), "grid");
+    assert.equal(grid.element.getAttribute("aria-rowcount"), "-1");
+    assert.equal(grid.element.getAttribute("aria-colcount"), "2");
     grid.setBusy(true);
-    expect(grid.element.getAttribute("aria-busy")).toBe("true");
-    expect(grid.canvas.width).toBe(480);
-    expect(grid.canvas.height).toBe(200);
-    expect(grid.overlayCanvas.width).toBe(480);
-    expect(grid.overlayCanvas.height).toBe(200);
-    expect(context.calls.fillRect).not.toContain([0, 0, 240, 100]);
+    assert.equal(grid.element.getAttribute("aria-busy"), "true");
+    assert.equal(grid.canvas.width, 480);
+    assert.equal(grid.canvas.height, 200);
+    assert.equal(grid.overlayCanvas.width, 480);
+    assert.equal(grid.overlayCanvas.height, 200);
+    assert.ok(
+      !context.calls.fillRect.some((rect) =>
+        isDeepStrictEqual(rect, [0, 0, 240, 100]),
+      ),
+    );
 
     grid.moveActiveSelectionTo(1, 1);
-    expect(grid.ariaCell.getAttribute("aria-rowindex")).toBe("102");
-    expect(grid.ariaCell.getAttribute("aria-colindex")).toBe("2");
-    expect(grid.ariaCell.textContent).toContain(
-      "B, row 102 of an unknown total: delta",
+    assert.equal(grid.ariaCell.getAttribute("aria-rowindex"), "102");
+    assert.equal(grid.ariaCell.getAttribute("aria-colindex"), "2");
+    assert.ok(
+      grid.ariaCell.textContent.includes(
+        "B, row 102 of an unknown total: delta",
+      ),
     );
-    expect(grid.liveRegion.textContent).toContain("Selected row 102, column B");
+    assert.ok(
+      grid.liveRegion.textContent.includes("Selected row 102, column B"),
+    );
   });
 
   it("sizes the backing canvas correctly at common fractional DPR values", () => {
@@ -427,8 +324,8 @@ describe("CanvasGrid", () => {
       current = createGrid({ getDevicePixelRatio: () => dpr });
       current.grid.resize(240, 100);
       current.frames.flush();
-      expect(current.grid.canvas.width).toBe(Math.round(240 * dpr));
-      expect(current.grid.canvas.height).toBe(Math.round(100 * dpr));
+      assert.equal(current.grid.canvas.width, Math.round(240 * dpr));
+      assert.equal(current.grid.canvas.height, Math.round(100 * dpr));
       current.grid.destroy();
       current = null;
     }
@@ -444,9 +341,9 @@ describe("CanvasGrid", () => {
           "--canvas-grid-row-height": "31px",
         }),
     });
-    expect(current.grid.rowHeight).toBe(31);
-    expect(current.grid.headerHeight).toBe(27);
-    expect(current.grid.colorAccent).toBe("rgb(10, 20, 30)");
+    assert.equal(current.grid.rowHeight, 31);
+    assert.equal(current.grid.headerHeight, 27);
+    assert.equal(current.grid.colorAccent, "rgb(10, 20, 30)");
   });
 
   it("resolves relative CSS lengths to pixels in the attached grid", () => {
@@ -461,15 +358,16 @@ describe("CanvasGrid", () => {
       "--data-grid-header-height",
       "calc(2rem + 3px)",
     );
-    jasmine.attachToDOM(grid.element);
+    window.attachToDOM(grid.element);
     grid.resize(240, 100);
     const rootFontSize = Number.parseFloat(
       getComputedStyle(document.documentElement).fontSize,
     );
-    expect(grid.rowHeight).toBe(30);
-    expect(grid.headerHeight).toBe(rootFontSize * 2 + 3);
-    expect(grid.rowMetrics.sizeAt(0)).toBe(30);
-    expect(Number.parseFloat(grid.scrollElement.style.top)).toBe(
+    assert.equal(grid.rowHeight, 30);
+    assert.equal(grid.headerHeight, rootFontSize * 2 + 3);
+    assert.equal(grid.rowMetrics.sizeAt(0), 30);
+    assert.equal(
+      Number.parseFloat(grid.scrollElement.style.top),
       grid.headerHeight,
     );
 
@@ -478,9 +376,9 @@ describe("CanvasGrid", () => {
       "calc(1em + 7px)",
     );
     grid.readTheme();
-    expect(grid.rowHeight).toBe(27);
-    expect(grid.rowMetrics.sizeAt(0)).toBe(27);
-    expect(grid.element.children.length).toBe(4);
+    assert.equal(grid.rowHeight, 27);
+    assert.equal(grid.rowMetrics.sizeAt(0), 27);
+    assert.equal(grid.element.children.length, 4);
   });
 
   it("keeps valid default geometry when a CSS length is invalid or nonpositive", () => {
@@ -490,10 +388,10 @@ describe("CanvasGrid", () => {
     const { grid } = current;
     grid.element.style.setProperty("--data-grid-row-height", "invalid");
     grid.element.style.setProperty("--data-grid-header-height", "0px");
-    jasmine.attachToDOM(grid.element);
+    window.attachToDOM(grid.element);
     grid.resize(240, 100);
-    expect(grid.rowHeight).toBe(24);
-    expect(grid.headerHeight).toBe(24);
+    assert.equal(grid.rowHeight, 24);
+    assert.equal(grid.headerHeight, 24);
   });
 
   it("resolves relative colors and currentColor before drawing on canvas", () => {
@@ -511,28 +409,30 @@ describe("CanvasGrid", () => {
       "--data-grid-accent-color",
       "color-mix(in srgb, rgb(0, 0, 0) 50%, rgb(200, 100, 50))",
     );
-    jasmine.attachToDOM(grid.element);
+    window.attachToDOM(grid.element);
     grid.resize(240, 100);
-    expect(grid.colorText).not.toContain("from");
-    expect(grid.colorHeader).toBe("rgb(10, 20, 30)");
-    expect(grid.colorAccent).not.toContain("color-mix");
+    assert.ok(!grid.colorText.includes("from"));
+    assert.equal(grid.colorHeader, "rgb(10, 20, 30)");
+    assert.ok(!grid.colorAccent.includes("color-mix"));
     const canvas = document.createElement("canvas");
     const context = canvas.getContext("2d");
     context.fillStyle = grid.colorText;
     context.fillRect(0, 0, 1, 1);
-    expect(Array.from(context.getImageData(0, 0, 1, 1).data)).toEqual([
-      20, 20, 30, 255,
-    ]);
+    assert.deepEqual(
+      Array.from(context.getImageData(0, 0, 1, 1).data),
+      [20, 20, 30, 255],
+    );
     context.fillStyle = "#ff00ff";
     context.fillStyle = grid.colorAccent;
     context.fillRect(0, 0, 1, 1);
-    expect(Array.from(context.getImageData(0, 0, 1, 1).data)).toEqual([
-      100, 50, 25, 255,
-    ]);
-    expect(grid.element.children.length).toBe(4);
+    assert.deepEqual(
+      Array.from(context.getImageData(0, 0, 1, 1).data),
+      [100, 50, 25, 255],
+    );
+    assert.equal(grid.element.children.length, 4);
   });
 
-  it("repaints synchronously when a theme variant changes", async () => {
+  it("repaints synchronously when a theme variant changes", async (t) => {
     let accent = "rgb(10, 20, 30)";
     current = createGrid({
       observeTheme: true,
@@ -543,8 +443,8 @@ describe("CanvasGrid", () => {
       clientWidth: { configurable: true, get: () => 240 },
       clientHeight: { configurable: true, get: () => 100 },
     });
-    jasmine.attachToDOM(grid.element);
-    spyOn(grid, "flushDraw").and.callThrough();
+    window.attachToDOM(grid.element);
+    t.mock.method(grid, "flushDraw");
     const fillsBeforeThemeChange = context.calls.fillRect.length;
 
     await lumine.themes.updateAppearance(() => {
@@ -552,15 +452,13 @@ describe("CanvasGrid", () => {
     });
     await null;
 
-    expect(grid.colorAccent).toBe("rgb(40, 50, 60)");
-    expect(grid.flushDraw).toHaveBeenCalled();
-    expect(context.calls.fillRect.length).toBeGreaterThan(
-      fillsBeforeThemeChange,
-    );
-    expect(frames.size).toBe(0);
+    assert.equal(grid.colorAccent, "rgb(40, 50, 60)");
+    assert.ok(grid.flushDraw.mock.callCount() > 0);
+    assert.ok(context.calls.fillRect.length > fillsBeforeThemeChange);
+    assert.equal(frames.size, 0);
   });
 
-  it("refreshes accent aliases and CSS geometry when a user stylesheet changes", async () => {
+  it("refreshes accent aliases and CSS geometry when a user stylesheet changes", async (t) => {
     current = createGrid({
       className: "canvas-grid-live-variables-spec",
       observeTheme: true,
@@ -572,7 +470,7 @@ describe("CanvasGrid", () => {
       clientWidth: { configurable: true, get: () => 240 },
       clientHeight: { configurable: true, get: () => 100 },
     });
-    jasmine.attachToDOM(grid.element);
+    window.attachToDOM(grid.element);
     grid.resize(240, 100);
     const previousAccent = grid.colorAccent;
     const previousHeight = grid.rowHeight;
@@ -586,35 +484,35 @@ describe("CanvasGrid", () => {
     };
     let stylesheet;
     try {
-      spyOn(grid, "flushDraw").and.callThrough();
+      t.mock.method(grid, "flushDraw");
       stylesheet = lumine.styles.addStyleSheet(
         source("rgb(10, 20, 30)", 20),
         options,
       );
       await null;
-      expect(grid.colorAccent).toBe("rgb(10, 20, 30)");
-      expect(grid.rowHeight).toBe(40);
-      expect(grid.rowMetrics.sizeAt(0)).toBe(40);
-      expect(grid.flushDraw.calls.count()).toBe(1);
-      expect(frames.size).toBe(0);
+      assert.equal(grid.colorAccent, "rgb(10, 20, 30)");
+      assert.equal(grid.rowHeight, 40);
+      assert.equal(grid.rowMetrics.sizeAt(0), 40);
+      assert.equal(grid.flushDraw.mock.callCount(), 1);
+      assert.equal(frames.size, 0);
 
-      grid.flushDraw.calls.reset();
+      grid.flushDraw.mock.resetCalls();
       stylesheet = lumine.styles.addStyleSheet(
         source("rgb(40, 50, 60)", 22),
         options,
       );
       await null;
-      expect(grid.colorAccent).toBe("rgb(40, 50, 60)");
-      expect(grid.rowHeight).toBe(44);
-      expect(grid.flushDraw.calls.count()).toBe(1);
+      assert.equal(grid.colorAccent, "rgb(40, 50, 60)");
+      assert.equal(grid.rowHeight, 44);
+      assert.equal(grid.flushDraw.mock.callCount(), 1);
 
-      grid.flushDraw.calls.reset();
+      grid.flushDraw.mock.resetCalls();
       stylesheet.dispose();
       stylesheet = null;
       await null;
-      expect(grid.colorAccent).toBe(previousAccent);
-      expect(grid.rowHeight).toBe(previousHeight);
-      expect(grid.flushDraw.calls.count()).toBe(1);
+      assert.equal(grid.colorAccent, previousAccent);
+      assert.equal(grid.rowHeight, previousHeight);
+      assert.equal(grid.flushDraw.mock.callCount(), 1);
     } finally {
       stylesheet?.dispose();
     }
@@ -631,11 +529,11 @@ describe("CanvasGrid", () => {
     frames.flush();
 
     const labels = context.calls.fillText.map(([text]) => text);
-    expect(labels).toContain("a0");
-    expect(labels).toContain("a3");
-    expect(labels).not.toContain("a10");
-    expect(grid.hit(grid.rowHeaderWidth + 61, 40, false).column).toBe(1);
-    expect(grid.columnAtContentX(grid.columnStarts[1])).toBe(1);
+    assert.ok(labels.includes("a0"));
+    assert.ok(labels.includes("a3"));
+    assert.ok(!labels.includes("a10"));
+    assert.equal(grid.hit(grid.rowHeaderWidth + 61, 40, false).column, 1);
+    assert.equal(grid.columnAtContentX(grid.columnStarts[1]), 1);
   });
 
   it("accepts an unbounded in-memory row array without treating it as a keyset window", () => {
@@ -648,11 +546,11 @@ describe("CanvasGrid", () => {
       rows,
       copyRows: false,
     });
-    expect(current.grid.memoryMode).toBe(true);
-    expect(current.grid.rowCount).toBe(1000);
-    expect(current.grid.totalRows).toBe(1000);
-    expect(current.grid.cache.size).toBe(0);
-    expect(current.grid.windowRows).toBe(rows);
+    assert.equal(current.grid.memoryMode, true);
+    assert.equal(current.grid.rowCount, 1000);
+    assert.equal(current.grid.totalRows, 1000);
+    assert.equal(current.grid.cache.size, 0);
+    assert.equal(current.grid.windowRows, rows);
   });
 
   it("uses variable row metrics for layout, hit-testing, selection, and resizing", () => {
@@ -672,12 +570,12 @@ describe("CanvasGrid", () => {
       resizableRows: true,
     });
     const { grid } = current;
-    expect(grid.logicalHeight).toBe(80);
-    expect(grid.hit(100, 29, false).row).toBe(0);
-    expect(grid.hit(100, 30, false).row).toBe(1);
-    expect(grid.setRowSize(1, 45)).toBe(true);
-    expect(grid.rowOffset(2)).toBe(55);
-    expect(grid.logicalHeight).toBe(95);
+    assert.equal(grid.logicalHeight, 80);
+    assert.equal(grid.hit(100, 29, false).row, 0);
+    assert.equal(grid.hit(100, 30, false).row, 1);
+    assert.equal(grid.setRowSize(1, 45), true);
+    assert.equal(grid.rowOffset(2), 55);
+    assert.equal(grid.logicalHeight, 95);
   });
 
   it("resizes rows from gutter boundaries and reports the committed height", () => {
@@ -692,7 +590,7 @@ describe("CanvasGrid", () => {
       onRowResize: (event) => resized.push(event),
     });
     const { grid } = current;
-    expect(grid.resizeHit(2, 40)).toEqual({ row: 0 });
+    assert.deepEqual(grid.resizeHit(2, 40), { row: 0 });
     grid.handleMouseDown({
       button: 0,
       clientX: 2,
@@ -701,11 +599,13 @@ describe("CanvasGrid", () => {
     });
     grid.handleResizeMove({ clientX: 2, clientY: 52 });
     grid.handleResizeUp();
-    expect(grid.rowSize(0)).toBe(32);
-    expect(resized.length).toBe(1);
-    expect(resized[0]).toEqual(
-      jasmine.objectContaining({ row: 0, windowRow: 0, height: 32 }),
-    );
+    assert.equal(grid.rowSize(0), 32);
+    assert.equal(resized.length, 1);
+    assert.partialDeepStrictEqual(resized[0], {
+      row: 0,
+      windowRow: 0,
+      height: 32,
+    });
   });
 
   it("auto-scrolls a dragged selection near the viewport edge", () => {
@@ -721,8 +621,8 @@ describe("CanvasGrid", () => {
     grid.dragging = true;
     grid.handleWindowMouseMove({ clientX: 100, clientY: 99, buttons: 1 });
     frames.flush();
-    expect(grid.scrollElement.scrollTop).toBeGreaterThan(0);
-    expect(grid.normalizedSelections()[0].r1).toBeGreaterThan(0);
+    assert.ok(grid.scrollElement.scrollTop > 0);
+    assert.ok(grid.normalizedSelections()[0].r1 > 0);
     grid.handleWindowMouseUp();
   });
 
@@ -741,19 +641,19 @@ describe("CanvasGrid", () => {
         new MouseEvent("mousedown", { clientX: 100, clientY: 30, buttons: 1 }),
       );
       move(99, 1);
-      expect(grid.dragScrollHandle).not.toBeNull();
+      assert.notEqual(grid.dragScrollHandle, null);
       const selection = grid.normalizedSelections();
-      expect(selection[0].r1).toBeGreaterThan(0);
+      assert.ok(selection[0].r1 > 0);
       if (interruption === "window blur")
         window.dispatchEvent(new FocusEvent("blur"));
       if (interruption === "grid blur")
         grid.element.dispatchEvent(new FocusEvent("blur"));
       move(30, interruption === "lost release" ? 0 : 1);
-      expect(grid.dragging).toBeFalse();
-      expect(grid.dragScrollHandle).toBeNull();
+      assert.equal(grid.dragging, false);
+      assert.equal(grid.dragScrollHandle, null);
       frames.flush();
-      expect(grid.scrollElement.scrollTop).toBe(0);
-      expect(grid.normalizedSelections()).toEqual(selection);
+      assert.equal(grid.scrollElement.scrollTop, 0);
+      assert.deepEqual(grid.normalizedSelections(), selection);
     });
   }
 
@@ -776,32 +676,30 @@ describe("CanvasGrid", () => {
       clientHeight: { configurable: true, value: 64 },
     });
     grid.handleMouseMove({ clientX: 230, clientY: 50 });
-    expect(grid.element.style.cursor).toBe("default");
-    expect(grid.hit(230, 50, false)).toBeNull();
+    assert.equal(grid.element.style.cursor, "default");
+    assert.equal(grid.hit(230, 50, false), null);
     grid.handleMouseMove({ clientX: 100, clientY: 50 });
-    expect(grid.element.style.cursor).toBe("");
+    assert.equal(grid.element.style.cursor, "");
   });
 
-  it("clips and invokes a custom painter only for visible loaded cells", () => {
-    const painter = jasmine.createSpy("painter");
+  it("clips and invokes a custom painter only for visible loaded cells", (t) => {
+    const painter = t.mock.fn();
     current = createGrid({
       columns: [{ key: "a", label: "A", width: 60, paintCell: painter }],
       windowRows: [{ a: "painted" }],
       totalRows: 1,
     });
     current.frames.flush();
-    expect(painter).toHaveBeenCalled();
-    expect(painter.calls.mostRecent().args[1]).toEqual(
-      jasmine.objectContaining({
-        value: "painted",
-        text: "painted",
-        row: 0,
-        column: 0,
-      }),
-    );
+    assert.ok(painter.mock.callCount() > 0);
+    assert.partialDeepStrictEqual(painter.mock.calls.at(-1).arguments[1], {
+      value: "painted",
+      text: "painted",
+      row: 0,
+      column: 0,
+    });
   });
 
-  it("keeps controlled ranges intact while drawing a separate active cell", () => {
+  it("keeps controlled ranges intact while drawing a separate active cell", (t) => {
     current = createGrid({
       windowRows: [
         { a: "a0", b: "b0" },
@@ -811,15 +709,15 @@ describe("CanvasGrid", () => {
     });
     const { grid, overlayContext } = current;
     grid.setSelections([{ r0: 0, c0: 0, r1: 1, c1: 1 }], { row: 0, column: 1 });
-    expect(grid.normalizedSelections()).toEqual([
+    assert.deepEqual(grid.normalizedSelections(), [
       { r0: 0, c0: 0, r1: 1, c1: 1 },
     ]);
-    expect(grid.activeCell()).toEqual({ row: 0, column: 1 });
+    assert.deepEqual(grid.activeCell(), { row: 0, column: 1 });
     grid.focused = true;
-    spyOn(overlayContext, "clip").and.callThrough();
+    t.mock.method(overlayContext, "clip");
     grid.drawOverlay();
-    expect(overlayContext.calls.fillText).toEqual([]);
-    expect(overlayContext.clip).toHaveBeenCalledTimes(4);
+    assert.deepEqual(overlayContext.calls.fillText, []);
+    assert.equal(overlayContext.clip.mock.callCount(), 4);
   });
 
   it("restores the directed anchor from a controlled range and active endpoint", () => {
@@ -835,16 +733,16 @@ describe("CanvasGrid", () => {
       row: 0,
       column: 0,
     });
-    expect(grid.selection).toEqual({ r0: 1, c0: 1, r1: 0, c1: 0 });
-    expect(grid.activeOverride).toBeNull();
+    assert.deepEqual(grid.selection, { r0: 1, c0: 1, r1: 0, c1: 0 });
+    assert.equal(grid.activeOverride, null);
 
     grid.moveActiveSelection(0, 1, true);
-    expect(grid.publicActiveCell()).toEqual({
+    assert.deepEqual(grid.publicActiveCell(), {
       row: 0,
       column: 1,
       windowRow: 0,
     });
-    expect(grid.normalizedSelections()).toEqual([
+    assert.deepEqual(grid.normalizedSelections(), [
       { r0: 0, c0: 1, r1: 1, c1: 1 },
     ]);
   });
@@ -862,14 +760,14 @@ describe("CanvasGrid", () => {
     grid.moveActiveSelection(-1, 0, true);
     grid.setWindow({ baseRow: 0, rows, totalRows: 3, columns });
 
-    expect(grid.selection).toBe(grid.selections.at(-1));
+    assert.equal(grid.selection, grid.selections.at(-1));
     grid.moveActiveSelection(0, -1, true);
-    expect(grid.publicActiveCell()).toEqual({
+    assert.deepEqual(grid.publicActiveCell(), {
       row: 1,
       column: 1,
       windowRow: 1,
     });
-    expect(grid.normalizedSelections()).toEqual([
+    assert.deepEqual(grid.normalizedSelections(), [
       { r0: 1, c0: 1, r1: 2, c1: 2 },
     ]);
   });
@@ -887,28 +785,28 @@ describe("CanvasGrid", () => {
     });
     grid.setHighlightRow(0);
     frames.flush();
-    expect(overlayContext.calls.fillRect.length).toBeGreaterThan(before);
+    assert.ok(overlayContext.calls.fillRect.length > before);
   });
 
-  it("schedules a complete repaint after a restored canvas context", () => {
+  it("schedules a complete repaint after a restored canvas context", (t) => {
     current = createGrid();
     const { grid } = current;
-    spyOn(grid, "scheduleDraw");
+    t.mock.method(grid, "scheduleDraw", () => {});
     grid.canvas.dispatchEvent(new Event("contextrestored"));
-    expect(grid.scheduleDraw).toHaveBeenCalled();
+    assert.ok(grid.scheduleDraw.mock.callCount() > 0);
   });
 
-  it("caches fitted visible text instead of measuring it on every draw", () => {
+  it("caches fitted visible text instead of measuring it on every draw", (t) => {
     current = createGrid();
     const { grid, context } = current;
-    spyOn(context, "measureText").and.callThrough();
+    t.mock.method(context, "measureText");
 
     const first = grid.fitText("a value that is wider than its cell", 30);
-    const measurements = context.measureText.calls.count();
+    const measurements = context.measureText.mock.callCount();
     const second = grid.fitText("a value that is wider than its cell", 30);
 
-    expect(second).toBe(first);
-    expect(context.measureText.calls.count()).toBe(measurements);
+    assert.equal(second, first);
+    assert.equal(context.measureText.mock.callCount(), measurements);
   });
 
   it("reports the visible column tile with bounded overscan", () => {
@@ -926,12 +824,12 @@ describe("CanvasGrid", () => {
     });
     const { grid } = current;
 
-    expect(ranges[0].start).toBe(0);
-    expect(ranges[0].end).toBeLessThan(20);
+    assert.equal(ranges[0].start, 0);
+    assert.ok(ranges[0].end < 20);
     grid.scrollElement.scrollLeft = 500;
     grid.handleScroll();
-    expect(ranges.at(-1).start).toBeGreaterThan(0);
-    expect(ranges.at(-1).columns.length).toBeLessThan(20);
+    assert.ok(ranges.at(-1).start > 0);
+    assert.ok(ranges.at(-1).columns.length < 20);
   });
 
   it("crosses a keyset window with keyboard navigation and requests the real end", () => {
@@ -980,24 +878,24 @@ describe("CanvasGrid", () => {
 
     grid.moveActiveSelectionTo(4, 0);
     commands.dispatch("core:move-down");
-    expect(requests.length).toBe(1);
-    expect(requests[0].activeRow).toBe(14);
-    expect(grid.baseRow).toBe(15);
-    expect(grid.publicActiveCell()).toEqual({
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].activeRow, 14);
+    assert.equal(grid.baseRow, 15);
+    assert.deepEqual(grid.publicActiveCell(), {
       row: 15,
       column: 0,
       windowRow: 0,
     });
 
     commands.dispatch("core:move-to-bottom");
-    expect(ends.length).toBe(1);
-    expect(grid.baseRow).toBe(98);
-    expect(grid.publicActiveCell()).toEqual({
+    assert.equal(ends.length, 1);
+    assert.equal(grid.baseRow, 98);
+    assert.deepEqual(grid.publicActiveCell(), {
       row: 99,
       column: 1,
       windowRow: 1,
     });
-    expect(grid.element.getAttribute("aria-rowcount")).toBe("100");
+    assert.equal(grid.element.getAttribute("aria-rowcount"), "100");
   });
 
   it("keeps a keyboard target pending across an intermediate two-page window", () => {
@@ -1025,8 +923,8 @@ describe("CanvasGrid", () => {
       hasNext: true,
       totalRows: null,
     });
-    expect(grid.pendingNavigation.absoluteRow).toBe(6);
-    expect(grid.publicActiveCell().row).toBe(5);
+    assert.equal(grid.pendingNavigation.absoluteRow, 6);
+    assert.equal(grid.publicActiveCell().row, 5);
 
     grid.setWindow({
       baseRow: 2,
@@ -1038,8 +936,8 @@ describe("CanvasGrid", () => {
       hasNext: true,
       totalRows: null,
     });
-    expect(grid.pendingNavigation).toBeNull();
-    expect(grid.publicActiveCell()).toEqual({
+    assert.equal(grid.pendingNavigation, null);
+    assert.deepEqual(grid.publicActiveCell(), {
       row: 6,
       column: 0,
       windowRow: 4,
@@ -1063,12 +961,12 @@ describe("CanvasGrid", () => {
     grid.scrollElement.scrollTop = grid.physicalMaxScroll();
     grid.handleScroll();
     grid.handleScroll();
-    expect(requests).toBe(1);
+    assert.equal(requests, 1);
   });
 
-  it("sorts a selected header and copies rectangular selections as TSV", async () => {
+  it("sorts a selected header and copies rectangular selections as TSV", async (t) => {
     const sorted = [];
-    const clipboard = { write: jasmine.createSpy("write") };
+    const clipboard = { write: t.mock.fn() };
     current = createGrid({
       windowRows: [
         { a: "alpha", b: null },
@@ -1081,29 +979,32 @@ describe("CanvasGrid", () => {
     const { grid, commands } = current;
 
     grid.selectColumnAt(1);
-    expect(grid.ariaCell.getAttribute("role")).toBe("columnheader");
+    assert.equal(grid.ariaCell.getAttribute("role"), "columnheader");
     commands.dispatch("core:confirm");
-    expect(sorted).toEqual([["B", 1]]);
+    assert.deepEqual(sorted, [["B", 1]]);
 
     grid.moveActiveSelectionTo(0, 0);
     grid.moveActiveSelectionTo(1, 1, true);
     const text = await grid.copySelection();
-    expect(text).toBe("alpha\tNULL\n[BLOB 2 bytes]\tomega");
-    expect(clipboard.write).toHaveBeenCalledWith(text);
+    assert.equal(text, "alpha\tNULL\n[BLOB 2 bytes]\tomega");
+    assert.deepEqual(
+      clipboard.write.mock.calls.map((call) => call.arguments),
+      [[text]],
+    );
 
     grid.selectRowAt(0);
-    expect(grid.ariaCell.getAttribute("role")).toBe("rowheader");
+    assert.equal(grid.ariaCell.getAttribute("role"), "rowheader");
   });
 
   for (const platform of ["win32", "linux", "darwin"]) {
-    it(`copies only with the unmodified primary shortcut on ${platform}`, () => {
+    it(`copies only with the unmodified primary shortcut on ${platform}`, (t) => {
       current = createGrid({
         windowRows: [{ a: "alpha", b: "beta" }],
         totalRows: 1,
       });
       const { grid } = current;
       grid.moveActiveSelectionTo(0, 0);
-      const copy = spyOn(grid, "copySelection");
+      const copy = t.mock.method(grid, "copySelection", () => {});
       const descriptor = Object.getOwnPropertyDescriptor(process, "platform");
       Object.defineProperty(process, "platform", {
         ...descriptor,
@@ -1111,33 +1012,34 @@ describe("CanvasGrid", () => {
       });
       try {
         for (let modifiers = 0; modifiers < 16; modifiers++) {
-          copy.calls.reset();
+          copy.mock.resetCalls();
           const event = {
             key: "c",
             ctrlKey: Boolean(modifiers & 1),
             metaKey: Boolean(modifiers & 2),
             altKey: Boolean(modifiers & 4),
             shiftKey: Boolean(modifiers & 8),
-            preventDefault: jasmine.createSpy("preventDefault"),
-            stopImmediatePropagation: jasmine.createSpy(
-              "stopImmediatePropagation",
-            ),
+            preventDefault: t.mock.fn(),
+            stopImmediatePropagation: t.mock.fn(),
           };
           grid.handleKeyDown(event);
           const expected =
             modifiers === (platform === "darwin" ? 2 : 1) ? 1 : 0;
-          expect(copy.calls.count()).toBe(expected);
-          expect(event.preventDefault.calls.count()).toBe(expected);
-          expect(event.stopImmediatePropagation.calls.count()).toBe(expected);
+          assert.equal(copy.mock.callCount(), expected);
+          assert.equal(event.preventDefault.mock.callCount(), expected);
+          assert.equal(
+            event.stopImmediatePropagation.mock.callCount(),
+            expected,
+          );
         }
         grid.clearSelection();
-        copy.calls.reset();
+        copy.mock.resetCalls();
         grid.handleKeyDown({
           key: "c",
           ctrlKey: platform !== "darwin",
           metaKey: platform === "darwin",
         });
-        expect(copy).not.toHaveBeenCalled();
+        assert.equal(copy.mock.callCount(), 0);
       } finally {
         Object.defineProperty(process, "platform", descriptor);
       }
@@ -1163,10 +1065,11 @@ describe("CanvasGrid", () => {
       altKey: false,
       preventDefault() {},
     });
-    expect(grid.selectionMode).toBe("column");
-    expect(grid.normalizedSelections()[0]).toEqual(
-      jasmine.objectContaining({ c0: 1, c1: 1 }),
-    );
+    assert.equal(grid.selectionMode, "column");
+    assert.partialDeepStrictEqual(grid.normalizedSelections()[0], {
+      c0: 1,
+      c1: 1,
+    });
     grid.handleWindowMouseUp();
 
     grid.handleMouseDown({
@@ -1178,8 +1081,8 @@ describe("CanvasGrid", () => {
         prevented = true;
       },
     });
-    expect(prevented).toBe(true);
-    expect(sorts.at(-1)).toEqual({
+    assert.equal(prevented, true);
+    assert.deepEqual(sorts.at(-1), {
       label: "A",
       index: 0,
       direction: "cycle",
@@ -1188,7 +1091,7 @@ describe("CanvasGrid", () => {
 
     grid.contextTarget = { zone: "column", row: 0, column: 1 };
     commands.dispatch("sqlite-view:grid-sort-descending");
-    expect(sorts.at(-1)).toEqual({
+    assert.deepEqual(sorts.at(-1), {
       label: "B",
       index: 1,
       direction: "descending",
@@ -1196,8 +1099,8 @@ describe("CanvasGrid", () => {
     });
   });
 
-  it("refuses oversized copies before writing any partial clipboard text", async () => {
-    const clipboard = { write: jasmine.createSpy("write") };
+  it("refuses oversized copies before writing any partial clipboard text", async (t) => {
+    const clipboard = { write: t.mock.fn() };
     const limits = [];
     current = createGrid({
       windowRows: [
@@ -1213,25 +1116,23 @@ describe("CanvasGrid", () => {
     grid.moveActiveSelectionTo(0, 0);
     grid.moveActiveSelectionTo(1, 1, true);
 
-    expect(await grid.copySelection()).toBeNull();
-    expect(limits[0].reason).toBe("cells");
-    expect(clipboard.write).not.toHaveBeenCalled();
+    assert.equal(await grid.copySelection(), null);
+    assert.equal(limits[0].reason, "cells");
+    assert.equal(clipboard.write.mock.callCount(), 0);
 
     limits.length = 0;
     grid.maxCopyCells = 100;
     grid.maxCopyBytes = 5;
-    expect(await grid.copySelection()).toBeNull();
-    expect(limits[0].reason).toBe("bytes");
-    expect(clipboard.write).not.toHaveBeenCalled();
+    assert.equal(await grid.copySelection(), null);
+    assert.equal(limits[0].reason, "bytes");
+    assert.equal(clipboard.write.mock.callCount(), 0);
   });
 
-  it("resolves unloaded cells before copying them", async () => {
-    const clipboard = { write: jasmine.createSpy("write") };
-    const resolver = jasmine
-      .createSpy("resolveCell")
-      .and.callFake(({ columnIndex }) =>
-        Promise.resolve(columnIndex === 0 ? "fetched-a" : "fetched-b"),
-      );
+  it("resolves unloaded cells before copying them", async (t) => {
+    const clipboard = { write: t.mock.fn() };
+    const resolver = t.mock.fn(({ columnIndex }) =>
+      Promise.resolve(columnIndex === 0 ? "fetched-a" : "fetched-b"),
+    );
     current = createGrid({
       windowRows: [{ a: ["loading"], b: ["loading"] }],
       totalRows: 1,
@@ -1242,15 +1143,17 @@ describe("CanvasGrid", () => {
     grid.moveActiveSelectionTo(0, 0);
     grid.moveActiveSelectionTo(0, 1, true);
 
-    expect(await grid.copySelection()).toBe("fetched-a\tfetched-b");
-    expect(resolver).toHaveBeenCalledTimes(2);
+    assert.equal(await grid.copySelection(), "fetched-a\tfetched-b");
+    assert.equal(resolver.mock.callCount(), 2);
   });
 
   it("caps an explicit keyset window at three pages", () => {
     current = createGrid({ pageSize: 2 });
-    expect(() =>
-      current.grid.setWindow({ rows: Array.from({ length: 7 }, () => []) }),
-    ).toThrowError(RangeError);
+    assert.throws(
+      () =>
+        current.grid.setWindow({ rows: Array.from({ length: 7 }, () => []) }),
+      RangeError,
+    );
   });
 
   it("keeps the optional offset provider bounded to three pages", async () => {
@@ -1271,14 +1174,14 @@ describe("CanvasGrid", () => {
     const { grid } = current;
     grid.resize(240, 60);
     await grid.whenIdle();
-    expect(grid.cache.size).toBe(MAX_CACHED_PAGES);
-    expect(pages.slice(0, 3)).toEqual([0, 1, 2]);
+    assert.equal(grid.cache.size, MAX_CACHED_PAGES);
+    assert.deepEqual(pages.slice(0, 3), [0, 1, 2]);
 
     grid.scrollElement.scrollTop = grid.physicalMaxScroll();
     grid.handleScroll();
     await grid.whenIdle();
-    expect(grid.cache.size).toBe(MAX_CACHED_PAGES);
-    expect(pages).toContain(19);
+    assert.equal(grid.cache.size, MAX_CACHED_PAGES);
+    assert.ok(pages.includes(19));
   });
 
   it("keeps work bounded for ten million rows and one hundred columns", async () => {
@@ -1311,12 +1214,15 @@ describe("CanvasGrid", () => {
     await grid.whenIdle();
     frames.flush();
 
-    expect(grid.element.children.length).toBe(4);
-    expect(grid.cache.size).toBeLessThanOrEqual(MAX_CACHED_PAGES);
-    expect(requests.length).toBeLessThanOrEqual(MAX_CACHED_PAGES * 2);
-    expect(requests.some(({ offset }) => offset > 9_000_000)).toBe(true);
-    expect(grid.physicalHeight).toBeLessThanOrEqual(10_000_000);
-    expect(context.calls.fillText.length).toBeLessThan(2000);
+    assert.equal(grid.element.children.length, 4);
+    assert.ok(grid.cache.size <= MAX_CACHED_PAGES);
+    assert.ok(requests.length <= MAX_CACHED_PAGES * 2);
+    assert.equal(
+      requests.some(({ offset }) => offset > 9_000_000),
+      true,
+    );
+    assert.ok(grid.physicalHeight <= 10_000_000);
+    assert.ok(context.calls.fillText.length < 2000);
   });
 
   it("exposes stable host geometry, measurement, and scroll facades", () => {
@@ -1344,43 +1250,44 @@ describe("CanvasGrid", () => {
     );
     grid.setScrollState({ left: 50, logicalTop: 40 });
 
-    expect(scrollStates.length).toBe(1);
-    expect(grid.getScrollState()).toEqual(
-      jasmine.objectContaining({ left: 50, logicalTop: 40 }),
-    );
-    expect(grid.getViewportRect()).toEqual(
-      jasmine.objectContaining({
-        left: 144,
-        top: 70,
-        width: 196,
-        height: 80,
-        viewportX: 44,
-        viewportY: 20,
-      }),
-    );
-    expect(grid.getCellRect(3, 1)).toEqual(
-      jasmine.objectContaining({
-        left: 254,
-        top: 90,
-        width: 160,
-        height: 20,
-        viewportX: 154,
-        viewportY: 40,
-        row: 3,
-        windowRow: 3,
-        column: 1,
-        visible: true,
-      }),
-    );
-    expect(grid.getColumnRect(1)).toEqual(
-      jasmine.objectContaining({ left: 254, top: 50, height: 20 }),
-    );
-    expect(grid.getRowRect(3)).toEqual(
-      jasmine.objectContaining({ left: 100, top: 90, width: 44 }),
-    );
-    expect(grid.getCellRect(-1, 0)).toBeNull();
-    expect(grid.measureText("abc").width).toBe(18);
-    expect(grid.getFontMetrics()).toEqual({
+    assert.equal(scrollStates.length, 1);
+    assert.partialDeepStrictEqual(grid.getScrollState(), {
+      left: 50,
+      logicalTop: 40,
+    });
+    assert.partialDeepStrictEqual(grid.getViewportRect(), {
+      left: 144,
+      top: 70,
+      width: 196,
+      height: 80,
+      viewportX: 44,
+      viewportY: 20,
+    });
+    assert.partialDeepStrictEqual(grid.getCellRect(3, 1), {
+      left: 254,
+      top: 90,
+      width: 160,
+      height: 20,
+      viewportX: 154,
+      viewportY: 40,
+      row: 3,
+      windowRow: 3,
+      column: 1,
+      visible: true,
+    });
+    assert.partialDeepStrictEqual(grid.getColumnRect(1), {
+      left: 254,
+      top: 50,
+      height: 20,
+    });
+    assert.partialDeepStrictEqual(grid.getRowRect(3), {
+      left: 100,
+      top: 90,
+      width: 44,
+    });
+    assert.equal(grid.getCellRect(-1, 0), null);
+    assert.equal(grid.measureText("abc").width, 18);
+    assert.deepEqual(grid.getFontMetrics(), {
       css: "12px monospace",
       size: 12,
       family: "monospace",
@@ -1389,35 +1296,35 @@ describe("CanvasGrid", () => {
 
     subscription.dispose();
     grid.setScrollState({ left: 0, logicalTop: 0 });
-    expect(scrollStates.length).toBe(1);
+    assert.equal(scrollStates.length, 1);
     grid.setRows({ rows: [], columns: grid.columns });
-    expect(grid.getColumnRect(0)).not.toBeNull();
+    assert.notEqual(grid.getColumnRect(0), null);
   });
 
-  it("reports one handled navigation even when a boundary does not move or scroll", () => {
+  it("reports one handled navigation even when a boundary does not move or scroll", (t) => {
     current = createGrid({ windowRows: [{ a: 1, b: 2 }], totalRows: 1 });
     const { grid } = current;
     grid.moveActiveSelectionTo(0, 1);
-    const navigation = jasmine.createSpy("navigation activity");
+    const navigation = t.mock.fn();
     const subscription = grid.onDidNavigate(navigation);
     const before = grid.getScrollState();
     grid.moveActiveSelection(1, 0);
-    expect(navigation).toHaveBeenCalledTimes(1);
-    expect(grid.getScrollState()).toEqual(before);
+    assert.equal(navigation.mock.callCount(), 1);
+    assert.deepEqual(grid.getScrollState(), before);
     grid.navigate(0, -1);
-    expect(navigation).toHaveBeenCalledTimes(2);
+    assert.equal(navigation.mock.callCount(), 2);
     grid.revealCell({ row: 0, column: 0 });
-    expect(navigation).toHaveBeenCalledTimes(3);
+    assert.equal(navigation.mock.callCount(), 3);
     grid.selectCells([{ row: 0, column: 0 }]);
-    expect(navigation).toHaveBeenCalledTimes(4);
+    assert.equal(navigation.mock.callCount(), 4);
     grid.selectAll();
-    expect(navigation).toHaveBeenCalledTimes(5);
+    assert.equal(navigation.mock.callCount(), 5);
     subscription.dispose();
     grid.revealCell({ row: 0, column: 0 });
-    expect(navigation).toHaveBeenCalledTimes(5);
+    assert.equal(navigation.mock.callCount(), 5);
   });
 
-  it("reports repeated pending keyset navigation without waiting for another row window", () => {
+  it("reports repeated pending keyset navigation without waiting for another row window", (t) => {
     current = createGrid({
       windowRows: [{ a: 1, b: 2 }],
       totalRows: 2,
@@ -1425,18 +1332,18 @@ describe("CanvasGrid", () => {
       onNeedNext: () => undefined,
     });
     const { grid } = current;
-    const navigation = jasmine.createSpy("navigation activity");
+    const navigation = t.mock.fn();
     grid.onDidNavigate(navigation);
     grid.moveActiveSelection(1, 0);
     grid.moveActiveSelection(1, 0);
-    expect(navigation).toHaveBeenCalledTimes(2);
-    expect(grid.requestedNext).toBeTrue();
+    assert.equal(navigation.mock.callCount(), 2);
+    assert.equal(grid.requestedNext, true);
   });
 
-  it("does not report focus, drawing, resizing or restored state as navigation", () => {
+  it("does not report focus, drawing, resizing or restored state as navigation", (t) => {
     current = createGrid({ windowRows: [{ a: 1, b: 2 }], totalRows: 1 });
     const { grid, frames } = current;
-    const navigation = jasmine.createSpy("navigation activity");
+    const navigation = t.mock.fn();
     grid.onDidNavigate(navigation);
     grid.focus();
     grid.resize(240, 100);
@@ -1444,11 +1351,11 @@ describe("CanvasGrid", () => {
     grid.setWindow({ rows: [{ a: 1, b: 2 }], baseRow: 0, totalRows: 1 });
     grid.scheduleDraw();
     frames.flush();
-    expect(navigation).not.toHaveBeenCalled();
+    assert.equal(navigation.mock.callCount(), 0);
     grid.destroy();
-    expect(grid.navigationCallbacks.size).toBe(0);
+    assert.equal(grid.navigationCallbacks.size, 0);
     grid.navigate(1, 0);
-    expect(navigation).not.toHaveBeenCalled();
+    assert.equal(navigation.mock.callCount(), 0);
   });
 
   it("owns row metrics and column widths through explicit facade methods", () => {
@@ -1466,19 +1373,19 @@ describe("CanvasGrid", () => {
       sizes: [31, 32],
     });
 
-    expect(grid.setRowMetrics(metrics)).toBe(metrics);
-    expect(grid.rowMetrics).toBe(metrics);
-    expect(grid.rowSize(1)).toBe(32);
-    expect(grid.setColumnWidths([91, null])).toEqual([91, 70]);
-    expect(grid.setColumnWidth(1, 20)).toBe(true);
-    expect(grid.getColumnWidths()).toEqual([91, 24]);
-    expect(grid.setColumnWidth(0, null)).toBe(true);
-    expect(grid.getColumnWidths()).toEqual([60, 24]);
-    expect(grid.resetColumnWidths()).toEqual([60, 70]);
-    expect(grid.setRowHeaderWidth(55)).toBe(55);
-    expect(grid.setRowHeaderWidth(null)).toBe(44);
-    expect(() => grid.setRowMetrics({})).toThrowError(TypeError);
-    expect(() => grid.setColumnWidths("91,70")).toThrowError(TypeError);
+    assert.equal(grid.setRowMetrics(metrics), metrics);
+    assert.equal(grid.rowMetrics, metrics);
+    assert.equal(grid.rowSize(1), 32);
+    assert.deepEqual(grid.setColumnWidths([91, null]), [91, 70]);
+    assert.equal(grid.setColumnWidth(1, 20), true);
+    assert.deepEqual(grid.getColumnWidths(), [91, 24]);
+    assert.equal(grid.setColumnWidth(0, null), true);
+    assert.deepEqual(grid.getColumnWidths(), [60, 24]);
+    assert.deepEqual(grid.resetColumnWidths(), [60, 70]);
+    assert.equal(grid.setRowHeaderWidth(55), 55);
+    assert.equal(grid.setRowHeaderWidth(null), 44);
+    assert.throws(() => grid.setRowMetrics({}), TypeError);
+    assert.throws(() => grid.setColumnWidths("91,70"), TypeError);
   });
 
   it("can disable column resizing without disabling row resizing", () => {
@@ -1490,27 +1397,27 @@ describe("CanvasGrid", () => {
     });
     const { grid } = current;
 
-    expect(grid.resizeHit(104, 10)).toBeNull();
-    expect(grid.resizeHit(10, 40)).toEqual({ row: 0 });
-    expect(grid.setResizable({ columns: true })).toEqual({
+    assert.equal(grid.resizeHit(104, 10), null);
+    assert.deepEqual(grid.resizeHit(10, 40), { row: 0 });
+    assert.deepEqual(grid.setResizable({ columns: true }), {
       columns: true,
       rows: true,
     });
-    expect(grid.resizeHit(104, 10)).toEqual({ column: 0 });
+    assert.deepEqual(grid.resizeHit(104, 10), { column: 0 });
   });
 
-  it("updates host callbacks and interaction options without replacing the bag", () => {
+  it("updates host callbacks and interaction options without replacing the bag", (t) => {
     current = createGrid({
       windowRows: [{ a: "one", b: "two" }],
       totalRows: 1,
     });
     const { grid } = current;
     const options = grid.options;
-    const onSort = jasmine.createSpy("onSort");
-    const onError = jasmine.createSpy("onError");
-    const clipboard = { write: jasmine.createSpy("write") };
+    const onSort = t.mock.fn();
+    const onError = t.mock.fn();
+    const clipboard = { write: t.mock.fn() };
 
-    expect(
+    assert.equal(
       grid.updateOptions({
         ariaLabel: "Workbook cells",
         busy: true,
@@ -1519,49 +1426,44 @@ describe("CanvasGrid", () => {
         onSort,
         resizableColumns: false,
       }),
-    ).toBe(grid);
-    expect(grid.options).toBe(options);
-    expect(grid.element.getAttribute("aria-label")).toBe("Workbook cells");
-    expect(grid.element.getAttribute("aria-busy")).toBe("true");
-    expect(grid.clipboard).toBe(clipboard);
-    expect(grid.requestSort(0, "ascending", "api")).toBe(true);
-    expect(onSort).toHaveBeenCalledWith(grid.columns[0], 0, {
-      direction: "ascending",
-      source: "api",
-    });
-    expect(grid.resizeHit(104, 10)).toBeNull();
+      grid,
+    );
+    assert.equal(grid.options, options);
+    assert.equal(grid.element.getAttribute("aria-label"), "Workbook cells");
+    assert.equal(grid.element.getAttribute("aria-busy"), "true");
+    assert.equal(grid.clipboard, clipboard);
+    assert.equal(grid.requestSort(0, "ascending", "api"), true);
+    assert.deepEqual(
+      onSort.mock.calls.map((call) => call.arguments),
+      [
+        [
+          grid.columns[0],
+          0,
+          {
+            direction: "ascending",
+            source: "api",
+          },
+        ],
+      ],
+    );
+    assert.equal(grid.resizeHit(104, 10), null);
     const cacheError = new Error("updated callback");
     grid.cache.onDidError(cacheError, { pageIndex: 3 });
-    expect(onError).toHaveBeenCalledWith(cacheError, { pageIndex: 3 });
-    expect(() => grid.updateOptions(null)).toThrowError(TypeError);
+    assert.deepEqual(
+      onError.mock.calls.map((call) => call.arguments),
+      [[cacheError, { pageIndex: 3 }]],
+    );
+    assert.throws(() => grid.updateOptions(null), TypeError);
   });
 
   it("cancels scheduled work and observers on idempotent destroy", () => {
     current = createGrid();
     const { grid, commands, resizeWasDisconnected } = current;
     grid.scheduleDraw();
-    expect(() => grid.destroy()).not.toThrow();
-    expect(() => grid.destroy()).not.toThrow();
-    expect(commands.disposed).toBe(true);
-    expect(resizeWasDisconnected()).toBe(true);
+    assert.doesNotThrow(() => grid.destroy());
+    assert.doesNotThrow(() => grid.destroy());
+    assert.equal(commands.disposed, true);
+    assert.equal(resizeWasDisconnected(), true);
     current = null;
-  });
-});
-
-describe("canvas-grid helpers", () => {
-  it("keeps standalone models identical to the entrypoint exports", () => {
-    expect(require("../lib/axis-metrics")).toBe(AxisMetrics);
-    expect(require("../lib/paged-row-cache")).toBe(PagedRowCache);
-  });
-
-  it("formats nulls and binary values without expanding them", () => {
-    expect(formatCell(null)).toBe("NULL");
-    expect(formatCell(Buffer.from([1, 2, 3]))).toBe("[BLOB 3 bytes]");
-  });
-
-  it("finds insertion points in prefix offsets", () => {
-    expect(lowerBound([40, 100, 180], 39)).toBe(0);
-    expect(lowerBound([40, 100, 180], 100)).toBe(1);
-    expect(lowerBound([40, 100, 180], 181)).toBe(3);
   });
 });

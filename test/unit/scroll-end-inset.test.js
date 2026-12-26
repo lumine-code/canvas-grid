@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { CanvasGrid } = require("../lib/canvas-grid");
-const GridGeometry = require("../lib/grid-geometry");
+const { CanvasGrid } = require("../../lib/canvas-grid");
+const GridGeometry = require("../../lib/grid-geometry");
 
 function gridModel({
   rows = 100,
