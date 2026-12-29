@@ -20,12 +20,15 @@ function frameQueue() {
     cancel(id) {
       callbacks.delete(id);
     },
+    step(time) {
+      const pending = Array.from(callbacks.values());
+      callbacks.clear();
+      pending.forEach((callback) => callback(time));
+    },
     flush() {
       let passes = 0;
       while (callbacks.size && passes++ < 20) {
-        const pending = Array.from(callbacks.values());
-        callbacks.clear();
-        pending.forEach((callback) => callback());
+        this.step();
       }
       if (callbacks.size)
         throw new Error("Animation frame queue did not settle");
@@ -213,6 +216,45 @@ describe("CanvasGrid", () => {
     assert.equal(overlay.mock.callCount(), 3);
   });
 
+  it("keeps unchanged backing stores across tab returns and single-axis resizes", () => {
+    current = createGrid();
+    const { grid } = current;
+    const observer = new MutationObserver(() => {});
+    for (const canvas of [grid.canvas, grid.overlayCanvas]) {
+      observer.observe(canvas, { attributeFilter: ["width", "height"] });
+    }
+    try {
+      grid.resize(0, 0);
+      grid.resize(240, 100);
+      assert.equal(observer.takeRecords().length, 0);
+      grid.resize(320, 100);
+      assert.deepEqual(
+        observer.takeRecords().map((entry) => entry.attributeName),
+        ["width", "width"],
+      );
+    } finally {
+      observer.disconnect();
+    }
+  });
+
+  it("does not consume or repaint a later frame after flushing or closing the grid", (t) => {
+    current = createGrid();
+    const { grid } = current;
+    const frames = [];
+    t.mock.method(grid, "requestFrame", (callback) => frames.push(callback));
+    t.mock.method(grid, "cancelFrame", () => {});
+    const paint = t.mock.method(grid, "drawBase");
+    grid.scheduleDraw();
+    grid.flushDraw();
+    grid.scheduleDraw();
+    frames[0]();
+    assert.equal(paint.mock.callCount(), 1);
+    assert.equal(grid.framePending, true);
+    grid.destroy();
+    frames[1]();
+    assert.equal(paint.mock.callCount(), 1);
+  });
+
   afterEach(() => {
     current?.grid.destroy();
     current = null;
@@ -261,6 +303,8 @@ describe("CanvasGrid", () => {
     grid.onDidScroll(listener);
     grid.scrollElement.scrollTop = 20;
     grid.paintScrollFrame();
+    assert.equal(listener.mock.callCount(), 1);
+    assert.equal(listener.mock.calls[0].arguments[0].top, 20);
     grid.scrollElement.dispatchEvent(new Event("scroll"));
     assert.equal(schedule.mock.callCount(), 0);
     assert.equal(listener.mock.callCount(), 1);
@@ -632,6 +676,190 @@ describe("CanvasGrid", () => {
     grid.handleWindowMouseUp();
   });
 
+  function dragFixture(options = {}) {
+    current = createGrid({
+      windowRows: Array.from({ length: 200 }, (_, index) => ({
+        a: index,
+        b: -index,
+      })),
+      totalRows: 200,
+      ...options,
+    });
+    const { grid } = current;
+    grid.scrollElement.getBoundingClientRect = () => ({
+      top: 20,
+      left: 44,
+      right: 240,
+      bottom: 100,
+      width: 196,
+      height: 80,
+    });
+    const mouse = (type, x, y, buttons = 1, button = 0) => {
+      (type === "mousedown" ? grid.element : window).dispatchEvent(
+        new MouseEvent(type, { clientX: x, clientY: y, buttons, button }),
+      );
+    };
+    return { ...current, mouse };
+  }
+
+  it("tracks a stationary press through wheel paints, native scroll and release before scroll", (t) => {
+    const { grid, mouse } = dragFixture();
+    const changes = t.mock.fn();
+    grid.onDidChangeSelection(changes);
+    mouse("mousedown", 90, 30);
+    for (let x = 89; x >= 84; x--) mouse("mousemove", x, 30);
+    assert.equal(changes.mock.callCount(), 1);
+    grid.scrollElement.scrollTop = 40;
+    grid.paintScrollFrame();
+    assert.deepEqual(grid.selection, { r0: 0, c0: 0, r1: 2, c1: 0 });
+    grid.scrollElement.dispatchEvent(new Event("scroll"));
+    assert.equal(changes.mock.callCount(), 2);
+    grid.scrollElement.scrollTop = 100;
+    grid.scrollElement.dispatchEvent(new Event("scroll"));
+    assert.equal(grid.selection.r1, 5);
+    mouse("mouseup", 90, 30, 1, 2);
+    assert.equal(grid.dragging, true);
+    grid.scrollElement.scrollTop = 80;
+    grid.scrollElement.scrollLeft = 32;
+    mouse("mouseup", 90, 50, 0);
+    assert.equal(grid.dragging, false);
+    assert.deepEqual(grid.selection, { r0: 0, c0: 0, r1: 5, c1: 1 });
+    grid.scrollElement.scrollTop = 180;
+    grid.scrollElement.dispatchEvent(new Event("scroll"));
+    assert.equal(changes.mock.callCount(), 4);
+    assert.equal(grid.selection.r1, 5);
+  });
+
+  it("extends the current range after a state restoration", () => {
+    const { grid } = dragFixture();
+    grid.startSelection({ zone: "body", row: 3, column: 1 });
+    grid.extendSelection({ row: 1, column: 0 });
+    grid.restoreState(grid.captureState());
+    grid.extendSelection({ row: 6, column: 0 });
+    assert.deepEqual(grid.normalizedSelections(), [
+      { r0: 3, c0: 0, r1: 6, c1: 1 },
+    ]);
+  });
+
+  it("follows a wheel before the first move and stops when the anchor record is replaced", () => {
+    const { grid, mouse } = dragFixture({ baseRow: 10 });
+    const rows = grid.windowRows;
+    mouse("mousedown", 90, 30);
+    grid.scrollElement.scrollTop = 60;
+    grid.scrollElement.dispatchEvent(new Event("scroll"));
+    assert.equal(grid.selection.r1, 3);
+    grid.setWindow({ baseRow: 9, rows: [{ a: -1 }, ...rows] });
+    assert.equal(grid.dragging, true);
+    assert.equal(grid.selection.r0, 1);
+    assert.equal(grid.selection.r1, 4);
+    grid.setWindow({ baseRow: 9, rows: rows.map((row) => ({ ...row })) });
+    assert.equal(grid.dragging, false);
+  });
+
+  for (const rate of [60, 120]) {
+    it(`keeps edge selection speed independent of a ${rate} Hz display`, (t) => {
+      const { grid, frames, mouse } = dragFixture();
+      t.mock.method(window.performance, "now", () => 1000);
+      mouse("mousedown", 90, 50);
+      mouse("mousemove", 90, 100);
+      for (let i = 1; i <= rate / 2; i++) frames.step(1000 + (1000 * i) / rate);
+      assert.ok(Math.abs(grid.scrollElement.scrollTop - 600) < 1);
+      const before = grid.scrollElement.scrollTop;
+      mouse("mousemove", 90, 60);
+      frames.step(1550);
+      assert.equal(grid.scrollElement.scrollTop, before);
+      mouse("mouseup", 90, 60, 0);
+    });
+  }
+
+  it("cancels edge scrolling when publication destroys the active grid", () => {
+    const { grid, frames, mouse } = dragFixture();
+    mouse("mousedown", 90, 30);
+    grid.onDidScroll(() => grid.destroy());
+    mouse("mousemove", 90, 100);
+    frames.flush();
+    assert.equal(grid.destroyed, true);
+    assert.equal(grid.dragging, false);
+    assert.equal(frames.size, 0);
+  });
+
+  it("stops edge frames at a fractionally clamped native maximum", () => {
+    const { grid, frames, mouse } = dragFixture();
+    const max = grid.physicalMaxScroll();
+    let top = max - 8;
+    Object.defineProperty(grid.scrollElement, "scrollTop", {
+      get: () => top,
+      set: (value) => {
+        top = Math.min(max - 0.25, value);
+      },
+    });
+    mouse("mousedown", 90, 50);
+    mouse("mousemove", 90, 100);
+    frames.flush();
+    assert.equal(top, max - 0.25);
+    assert.equal(grid.dragScrollHandle, null);
+    mouse("mouseup", 90, 100, 0);
+  });
+
+  it("cancels pending edge motion for a wheel reversal until the pointer moves", () => {
+    const { grid, frames, mouse } = dragFixture();
+    grid.scrollElement.scrollTop = 500;
+    mouse("mousedown", 90, 50);
+    mouse("mousemove", 90, 99);
+    assert.notEqual(grid.dragScrollHandle, null);
+    const wheel = new WheelEvent("wheel", {
+      bubbles: true,
+      cancelable: true,
+      deltaY: -120,
+      buttons: 1,
+    });
+    grid.scrollElement.dispatchEvent(wheel);
+    assert.equal(wheel.defaultPrevented, false);
+    grid.scrollElement.scrollTop = 380;
+    grid.paintScrollFrame();
+    mouse("mousemove", 90, 99);
+    frames.flush();
+    assert.equal(grid.scrollElement.scrollTop, 380);
+    assert.equal(grid.selection.r1, grid.hit(90, 99, true).row);
+    mouse("mousemove", 90, 98);
+    assert.notEqual(grid.dragScrollHandle, null);
+    mouse("mouseup", 90, 98, 0);
+    assert.equal(grid.dragScrollHandle, null);
+  });
+
+  it("does not attach a new drag to a grid closed by its selection listener", () => {
+    const { grid, mouse } = dragFixture();
+    grid.onDidChangeSelection(() => grid.destroy());
+    mouse("mousedown", 90, 50);
+    assert.equal(grid.destroyed, true);
+    assert.equal(grid.dragging, false);
+  });
+
+  for (const end of ["blur", "lost release", "hidden", "mouse up"]) {
+    it(`ends a row resize once on ${end}, independently of other buttons`, (t) => {
+      const changed = t.mock.fn();
+      const { grid, mouse } = dragFixture({
+        resizableRows: true,
+        onRowResize: changed,
+      });
+      mouse("mousedown", 2, 40);
+      mouse("mousemove", 2, 52);
+      mouse("mouseup", 2, 52, 1, 2);
+      assert.equal(changed.mock.callCount(), 0);
+      if (end === "blur") window.dispatchEvent(new FocusEvent("blur"));
+      if (end === "lost release") mouse("mousemove", 2, 100, 0);
+      if (end === "hidden") grid.resize(0, 0);
+      if (end === "mouse up") mouse("mouseup", 2, 56, 0);
+      mouse("mousemove", 2, 75);
+      mouse("mouseup", 2, 75, 0);
+      assert.equal(changed.mock.callCount(), 1);
+      assert.equal(
+        changed.mock.calls[0].arguments[0].height,
+        end === "mouse up" ? 36 : 32,
+      );
+    });
+  }
+
   for (const interruption of ["window blur", "grid blur", "lost release"]) {
     it(`stops selection and pending edge scrolling on ${interruption}`, () => {
       current = createGrid({
@@ -662,6 +890,29 @@ describe("CanvasGrid", () => {
       assert.deepEqual(grid.normalizedSelections(), selection);
     });
   }
+
+  it("measures each surface once on hover and keeps the tooltip stable inside a cell", (t) => {
+    const { grid } = dragFixture({
+      windowRows: [{ a: "long cell name".repeat(12) }],
+    });
+    const bounds = t.mock.method(grid.element, "getBoundingClientRect");
+    const port = t.mock.method(grid.scrollElement, "getBoundingClientRect");
+    const observer = new MutationObserver(() => {});
+    observer.observe(grid.element, { attributeFilter: ["title"] });
+    try {
+      grid.handleMouseMove({ clientX: 90, clientY: 30 });
+      assert.equal(bounds.mock.callCount(), 1);
+      assert.equal(port.mock.callCount(), 1);
+      assert.equal(grid.element.title, "long cell name".repeat(12));
+      grid.handleMouseMove({ clientX: 88, clientY: 31 });
+      assert.equal(observer.takeRecords().length, 1);
+      grid.handleMouseMove({ clientX: 104, clientY: 10 });
+      assert.equal(grid.element.title, "");
+      assert.equal(grid.element.style.cursor, "col-resize");
+    } finally {
+      observer.disconnect();
+    }
+  });
 
   it("uses the default cursor over native scrollbar areas", () => {
     current = createGrid({
